@@ -8,9 +8,13 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Roblox Operator", version="1.1.0")
+app = FastAPI(title="AI Roblox Operator", version="1.2.0")
 
-ALLOWED_ACTIONS = {"say", "look_at", "move_to_marker", "collect_test_item", "wait"}
+PALETTES = {"blue", "purple", "green", "dark", "orange"}
+ALLOWED_ACTIONS = {
+    "create_gui", "delete_gui", "set_gui_color",
+    "set_gui_title", "add_button", "clear_generated_gui",
+}
 MAX_ACTIONS = 8
 
 
@@ -53,20 +57,15 @@ def validate_plan(plan: Any) -> dict:
     for action in plan["actions"][:MAX_ACTIONS]:
         if not isinstance(action, dict) or action.get("type") not in ALLOWED_ACTIONS:
             continue
-        item = {"type": action["type"]}
-        if item["type"] == "say":
-            item["text"] = str(action.get("text", "Hello from Operator"))[:120]
-        elif item["type"] == "look_at":
-            item["target"] = str(action.get("target", "workspace"))[:40]
-        elif item["type"] == "move_to_marker":
-            item["marker"] = str(action.get("marker", "BlueMarker"))[:40]
-        elif item["type"] == "collect_test_item":
-            item["item"] = str(action.get("item", "TestItem"))[:40]
-        elif item["type"] == "wait":
-            try:
-                item["seconds"] = max(0, min(5, float(action.get("seconds", 1))))
-            except (TypeError, ValueError):
-                item["seconds"] = 1
+        kind = action["type"]
+        item = {"type": kind}
+        if kind in {"create_gui", "set_gui_title"}:
+            item["title"] = str(action.get("title", "AI Generated GUI"))[:40]
+        elif kind == "set_gui_color":
+            color = str(action.get("color", "blue")).lower()
+            item["color"] = color if color in PALETTES else "blue"
+        elif kind == "add_button":
+            item["label"] = str(action.get("label", "New Button"))[:28]
         clean.append(item)
     return {"actions": clean}
 
@@ -76,7 +75,7 @@ def root():
     return {
         "name": "AI Roblox Operator",
         "status": "online",
-        "scope": "Roblox Studio owned test experiences",
+        "scope": "Roblox Studio local GUI assistant",
     }
 
 
@@ -99,13 +98,15 @@ def create_plan(
 
     client = Groq(api_key=api_key)
     system = (
-        "You are a planner for a developer-owned Roblox Studio test experience. "
-        "Return JSON only with an actions array. Allowed action types only: "
-        "say(text), look_at(target), move_to_marker(marker), "
-        "collect_test_item(item), wait(seconds). "
-        "Never generate Lua or code. Never propose actions in third-party games, "
-        "account automation, exploits, anti-cheat bypass, or unauthorized access. "
-        'If a request is outside scope, return {"actions":[]}.'
+        "You are an assistant that controls ONLY a generated GUI in the user's "
+        "own Roblox Studio test experience. Return JSON only with an actions array. "
+        "Allowed actions: create_gui(title), delete_gui(), set_gui_color(color), "
+        "set_gui_title(title), add_button(label), clear_generated_gui(). "
+        "Color must be one of blue, purple, green, dark, orange. "
+        "Never generate or execute code, scripts, commands, HTTP requests, or "
+        "arbitrary Roblox instances. Never control characters, accounts, inventory, "
+        "other players, or third-party games. Never delete or edit existing game "
+        "objects or scripts. If the request is outside scope, return {\"actions\":[]}."
     )
     try:
         completion = client.chat.completions.create(
