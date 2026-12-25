@@ -75,12 +75,15 @@ local function requestPlan(player, command)
         })
     end)
 
-    if not ok or not response or not response.Success then
-        local message = "Не удалось связаться с AI backend. Проверь HTTP и Creator Hub Secret."
-        if response then
-            message = "Backend вернул HTTP " .. tostring(response.StatusCode)
-        end
-        actionsEvent:FireClient(player, {}, message)
+    if not ok or not response then
+        warn("[Operator] Request error: " .. tostring(response))
+        actionsEvent:FireClient(player, {}, "Ошибка HTTP-запроса. Проверь HTTP и Creator Hub Secret.")
+        busy[player] = nil
+        return
+    end
+
+    if not response.Success then
+        actionsEvent:FireClient(player, {}, "Backend вернул HTTP " .. tostring(response.StatusCode))
         busy[player] = nil
         return
     end
