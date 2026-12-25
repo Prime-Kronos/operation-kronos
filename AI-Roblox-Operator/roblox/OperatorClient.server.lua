@@ -1,82 +1,68 @@
--- AI Roblox Operator: authenticated server-side bridge for YOUR Roblox Studio experience.
+-- AI Roblox Operator: Groq-backed GUI command bridge for Roblox Studio.
 -- Place this Script in ServerScriptService.
--- Create a Secret named OPERATOR_API_TOKEN in Creator Hub (value copied from Render).
--- Enable "Allow HTTP Requests" in Game Settings > Security.
--- This script never runs arbitrary Lua and only previews the approved action types.
+-- Requires Creator Hub secret OPERATOR_API_TOKEN and Allow HTTP Requests.
+-- This bridge is Studio-only and executes a strict GUI action allowlist.
 
 local HttpService = game:GetService("HttpService")
-local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local API_URL = "https://ai-roblox-operator-g9dy.onrender.com/plan"
 local SECRET_NAME = "OPERATOR_API_TOKEN"
 local MIN_SECONDS_BETWEEN_REQUESTS = 4
 local MAX_COMMAND_LENGTH = 500
 
+if not RunService:IsStudio() then
+    warn("[Operator] This assistant is restricted to Roblox Studio test sessions.")
+    return
+end
+
+local function getOrCreateRemote(name)
+    local remote = ReplicatedStorage:FindFirstChild(name)
+    if not remote then
+        remote = Instance.new("RemoteEvent")
+        remote.Name = name
+        remote.Parent = ReplicatedStorage
+    end
+    return remote
+end
+
+local submitEvent = getOrCreateRemote("OperatorSubmitCommand")
+local actionsEvent = getOrCreateRemote("OperatorRunActions")
+
+local lastRequestAt = {}
+local busy = {}
+
 local ALLOWED = {
-    say = true,
-    look_at = true,
-    move_to_marker = true,
-    collect_test_item = true,
-    wait = true,
+    create_gui = true,
+    delete_gui = true,
+    set_gui_color = true,
+    set_gui_title = true,
+    add_button = true,
+    clear_generated_gui = true,
 }
 
-local busy = false
-local lastRequestAt = 0
-
-local commandEvent = ServerStorage:FindFirstChild("OperatorCommand")
-if not commandEvent then
-    commandEvent = Instance.new("BindableEvent")
-    commandEvent.Name = "OperatorCommand"
-    commandEvent.Parent = ServerStorage
-end
-
-local function runPreviewAction(action)
-    if type(action) ~= "table" or not ALLOWED[action.type] then
-        warn("[Operator] Rejected unsupported action")
+local function requestPlan(player, command)
+    if typeof(command) ~= "string" or #command < 1 or #command > MAX_COMMAND_LENGTH then
+        actionsEvent:FireClient(player, {}, "Команда должна быть длиной 1–500 символов.")
         return
     end
 
-    if action.type == "say" then
-        print("[Operator AI] " .. tostring(action.text or "Hello") )
-    elseif action.type == "look_at" then
-        print("[Operator AI] Preview look_at target: " .. tostring(action.target))
-    elseif action.type == "move_to_marker" then
-        local markerName = tostring(action.marker or "BlueMarker")
-        local marker = workspace:FindFirstChild(markerName)
-        if marker and marker:IsA("BasePart") then
-            print("[Operator AI] Marker verified: " .. markerName .. " (preview only)")
-        else
-            warn("[Operator AI] Marker not found: " .. markerName)
-        end
-    elseif action.type == "collect_test_item" then
-        print("[Operator AI] Collection preview: " .. tostring(action.item or "TestItem"))
-    elseif action.type == "wait" then
-        local seconds = math.clamp(tonumber(action.seconds) or 1, 0, 5)
-        task.wait(seconds)
-    end
-end
-
-local function requestPlan(command)
-    if type(command) ~= "string" or #command < 1 or #command > MAX_COMMAND_LENGTH then
-        warn("[Operator] Command must be 1-500 characters")
-        return
-    end
-
-    if busy then
-        warn("[Operator] A request is already running")
+    if busy[player] then
+        actionsEvent:FireClient(player, {}, "Предыдущая команда ещё выполняется.")
         return
     end
 
     local now = os.clock()
-    if now - lastRequestAt < MIN_SECONDS_BETWEEN_REQUESTS then
-        warn("[Operator] Please wait before sending another command")
+    if now - (lastRequestAt[player] or 0) < MIN_SECONDS_BETWEEN_REQUESTS then
+        actionsEvent:FireClient(player, {}, "Подожди несколько секунд перед следующим запросом.")
         return
     end
 
-    busy = true
-    lastRequestAt = now
+    busy[player] = true
+    lastRequestAt[player] = now
 
-    local ok, result = pcall(function()
+    local ok, response = pcall(function()
         local tokenSecret = HttpService:GetSecret(SECRET_NAME)
         return HttpService:RequestAsync({
             Url = API_URL,
@@ -89,40 +75,47 @@ local function requestPlan(command)
         })
     end)
 
-    if not ok then
-        warn("[Operator] HTTP request failed. Check HTTP settings and Creator Hub secret.")
-        warn(tostring(result))
-        busy = false
-        return
-    end
-
-    if not result.Success then
-        warn("[Operator] Backend returned HTTP " .. tostring(result.StatusCode))
-        busy = false
+    if not ok or not response or not response.Success then
+        local message = "Не удалось связаться с AI backend. Проверь HTTP и Creator Hub Secret."
+        if response then
+            message = "Backend вернул HTTP " .. tostring(response.StatusCode)
+        end
+        actionsEvent:FireClient(player, {}, message)
+        busy[player] = nil
         return
     end
 
     local decodedOk, payload = pcall(function()
-        return HttpService:JSONDecode(result.Body)
+        return HttpService:JSONDecode(response.Body)
     end)
 
-    if not decodedOk or type(payload) ~= "table" or type(payload.plan) ~= "table"
+    if not decodedOk or type(payload) ~= "table"
+        or type(payload.plan) ~= "table"
         or type(payload.plan.actions) ~= "table" then
-        warn("[Operator] Backend response format was invalid")
-        busy = false
+        actionsEvent:FireClient(player, {}, "Ответ ИИ имеет неверный формат.")
+        busy[player] = nil
         return
     end
 
-    print("[Operator] AI plan received. Task ID: " .. tostring(payload.task_id))
+    local clean = {}
     for _, action in ipairs(payload.plan.actions) do
-        runPreviewAction(action)
+        if #clean >= 8 then break end
+        if type(action) == "table" and ALLOWED[action.type] then
+            table.insert(clean, action)
+        end
     end
 
-    busy = false
+    actionsEvent:FireClient(player, clean, "Готово. Задача: " .. tostring(payload.task_id))
+    busy[player] = nil
 end
 
-commandEvent.Event:Connect(function(command)
-    task.spawn(requestPlan, command)
+submitEvent.OnServerEvent:Connect(function(player, command)
+    task.spawn(requestPlan, player, command)
 end)
 
-print("[Operator] Connected bridge is ready. Fire ServerStorage.OperatorCommand from a trusted server Script.")
+game:GetService("Players").PlayerRemoving:Connect(function(player)
+    busy[player] = nil
+    lastRequestAt[player] = nil
+end)
+
+print("[Operator] Groq GUI bridge ready. Studio-only mode.")
