@@ -12,8 +12,10 @@ app = FastAPI(title="AI Roblox Operator", version="1.0.0")
 ALLOWED_ACTIONS = {"say", "look_at", "move_to_marker", "collect_test_item", "wait"}
 MAX_ACTIONS = 8
 
+
 class PlanRequest(BaseModel):
     command: str = Field(min_length=1, max_length=500)
+
 
 def get_db():
     url = os.getenv("DATABASE_URL")
@@ -22,12 +24,24 @@ def get_db():
     import psycopg
     return psycopg.connect(url)
 
+
+def ensure_schema(db) -> None:
+    with db.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS operator_tasks (
+                task_id TEXT PRIMARY KEY,
+                command TEXT NOT NULL,
+                plan JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL
+            )
+        """)
+
+
 def validate_plan(plan: Any) -> dict:
     if not isinstance(plan, dict) or not isinstance(plan.get("actions"), list):
         raise ValueError("Model returned an invalid plan")
-    actions = plan["actions"][:MAX_ACTIONS]
     clean = []
-    for action in actions:
+    for action in plan["actions"][:MAX_ACTIONS]:
         if not isinstance(action, dict) or action.get("type") not in ALLOWED_ACTIONS:
             continue
         item = {"type": action["type"]}
@@ -47,20 +61,29 @@ def validate_plan(plan: Any) -> dict:
         clean.append(item)
     return {"actions": clean}
 
+
 @app.get("/")
 def root():
-    return {"name": "AI Roblox Operator", "status": "online", "scope": "Roblox Studio owned test experiences"}
+    return {
+        "name": "AI Roblox Operator",
+        "status": "online",
+        "scope": "Roblox Studio owned test experiences",
+    }
+
 
 @app.get("/health")
 def health():
     return {"ok": True}
+
 
 @app.post("/plan")
 def create_plan(req: PlanRequest):
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise HTTPException(503, "GROQ_API_KEY is not configured")
+
     from groq import Groq
+
     client = Groq(api_key=api_key)
     system = (
         "You are a planner for a developer-owned Roblox Studio test experience. "
@@ -69,40 +92,46 @@ def create_plan(req: PlanRequest):
         "collect_test_item(item), wait(seconds). "
         "Never generate Lua or code. Never propose actions in third-party games, "
         "account automation, exploits, anti-cheat bypass, or unauthorized access. "
-        "If a request is outside scope, return {\"actions\":[]}."
+        'If a request is outside scope, return {"actions":[]}.'
     )
     try:
         completion = client.chat.completions.create(
             model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-            messages=[{"role": "system", "content": system},
-                      {"role": "user", "content": req.command}],
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": req.command},
+            ],
             temperature=0.2,
             response_format={"type": "json_object"},
         )
         plan = validate_plan(json.loads(completion.choices[0].message.content))
     except Exception as exc:
         raise HTTPException(502, f"Planner failed: {type(exc).__name__}")
+
     task_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(timezone.utc)
     db = get_db()
     if db:
         try:
-            with db, db.cursor() as cur:
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS operator_tasks (
-                        task_id TEXT PRIMARY KEY,
-                        command TEXT NOT NULL,
-                        plan JSONB NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL
+            with db:
+                ensure_schema(db)
+                with db.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO operator_tasks(task_id, command, plan, created_at)
+                        VALUES (%s, %s, %s, %s)
+                        """,
+                        (task_id, req.command, json.dumps(plan), created_at),
                     )
-                """)
-                cur.execute(
-                    "INSERT INTO operator_tasks(task_id, command, plan, created_at) VALUES (%s,%s,%s,%s)",
-                    (task_id, req.command, json.dumps(plan), created_at),
-                )
         finally:
             db.close()
-    return {"task_id": task_id, "created_at": created_at, "plan": plan}
+
+    return {
+        "task_id": task_id,
+        "created_at": created_at.isoformat(),
+        "plan": plan,
+    }
+
 
 @app.get("/tasks/{task_id}")
 def get_task(task_id: str):
@@ -110,11 +139,20 @@ def get_task(task_id: str):
     if not db:
         raise HTTPException(503, "DATABASE_URL is not configured")
     try:
-        with db, db.cursor() as cur:
-            cur.execute("SELECT task_id, command, plan, created_at FROM operator_tasks WHERE task_id=%s", (task_id,))
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT task_id, command, plan, created_at "
+                "FROM operator_tasks WHERE task_id = %s",
+                (task_id,),
+            )
             row = cur.fetchone()
             if not row:
                 raise HTTPException(404, "Task not found")
-            return {"task_id": row[0], "command": row[1], "plan": row[2], "created_at": row[3]}
+            return {
+                "task_id": row[0],
+                "command": row[1],
+                "plan": row[2],
+                "created_at": row[3].isoformat(),
+            }
     finally:
         db.close()
