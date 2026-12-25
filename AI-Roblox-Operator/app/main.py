@@ -1,13 +1,14 @@
 import json
 import os
+import secrets
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Roblox Operator", version="1.0.0")
+app = FastAPI(title="AI Roblox Operator", version="1.1.0")
 
 ALLOWED_ACTIONS = {"say", "look_at", "move_to_marker", "collect_test_item", "wait"}
 MAX_ACTIONS = 8
@@ -15,6 +16,14 @@ MAX_ACTIONS = 8
 
 class PlanRequest(BaseModel):
     command: str = Field(min_length=1, max_length=500)
+
+
+def require_operator_token(token: str | None) -> None:
+    expected = os.getenv("OPERATOR_API_TOKEN")
+    if not expected:
+        raise HTTPException(503, "OPERATOR_API_TOKEN is not configured")
+    if not token or not secrets.compare_digest(token, expected):
+        raise HTTPException(401, "Invalid operator token")
 
 
 def get_db():
@@ -77,7 +86,11 @@ def health():
 
 
 @app.post("/plan")
-def create_plan(req: PlanRequest):
+def create_plan(
+    req: PlanRequest,
+    operator_token: str | None = Header(default=None, alias="X-Operator-Token"),
+):
+    require_operator_token(operator_token)
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise HTTPException(503, "GROQ_API_KEY is not configured")
@@ -134,7 +147,11 @@ def create_plan(req: PlanRequest):
 
 
 @app.get("/tasks/{task_id}")
-def get_task(task_id: str):
+def get_task(
+    task_id: str,
+    operator_token: str | None = Header(default=None, alias="X-Operator-Token"),
+):
+    require_operator_token(operator_token)
     db = get_db()
     if not db:
         raise HTTPException(503, "DATABASE_URL is not configured")
